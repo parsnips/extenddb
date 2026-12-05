@@ -19,6 +19,12 @@
 //!    here: `vector_indexes` lives in the catalog database and the write runs on
 //!    the data database, so no single transaction spans them. Freshness parity
 //!    with a GSI is the achievable property, and it is the one that matters.
+//!    That parity includes the GSI's answer to a write that read the catalog
+//!    just before the index's row committed: the build waits out such writes
+//!    before its first page, and one that is slow maintains the index itself
+//!    before it commits (`gsi_build::fix_up_stale_write`). It also includes the
+//!    write-path index cache (`index_cache`), which may serve this read from
+//!    one taken a moment earlier.
 //! 2. **A malformed or wrong-dimension stored vector is non-indexable, not an
 //!    error.** Such an item cannot have passed live validation, so it arrived
 //!    before the index existed and was skipped by the backfill. Failing the write
@@ -584,6 +590,19 @@ impl extenddb_storage::vector_lifecycle::VectorIndexBuild for PostgresVectorBuil
         let meta = self.meta()?.clone();
         let base_sks = all_sort_key_info(&self.base_key_schema, &self.attribute_definitions);
         let base_table = super::data_table_name(&self.table_id);
+
+        // Before the first page, wait out every write that may not know this
+        // index exists, the way a GSI build does (`gsi_build`): a write that read
+        // the catalog before the index row committed either finishes within
+        // `GRACE_WRITE` of that read, and then holds the table lock the barrier
+        // waits for, or repairs the index itself before it commits. Without this
+        // the scan could pass an item such a write is about to change, and
+        // nothing would ever tell the index. A failed barrier fails the batch,
+        // which leaves the index CREATING for recovery to rebuild.
+        if cursor.is_none() {
+            tokio::time::sleep(super::gsi_build::GRACE_PUBLISH).await;
+            super::gsi_build::write_barrier(&self.data, &self.table_id).await?;
+        }
 
         // Order by the whole key so the keyset comparison below is total, and select
         // the key columns because they are the cursor.

@@ -116,9 +116,11 @@ impl PostgresEngine {
             if !table_indexes.contains_key(name) {
                 let tid = transact_op_table_id(op);
                 let (indexes, vector_metas, read_at) =
-                    fetch_write_path_indexes(tid, &self.pool).await?;
-                // The earliest read bounds every table's staleness.
-                stamp.get_or_insert(read_at);
+                    fetch_write_path_indexes(tid, &self.pool, &self.write_path_index_cache).await?;
+                // The earliest read bounds every table's staleness. Not the
+                // first one returned: a table served from the write-path index
+                // cache carries the stamp of an earlier read.
+                stamp = Some(stamp.map_or(read_at, |s| s.older(read_at)));
                 table_indexes.insert(name.to_owned(), indexes);
                 table_vector_metas.insert(name.to_owned(), vector_metas);
             }
@@ -277,19 +279,26 @@ impl PostgresEngine {
 
         // GSIs created since the index read, if this transaction took long enough
         // that a backfill may have passed its items. Read once per table.
+        // Vector indexes created since are found in the same read.
         let mut missed: HashMap<String, Vec<IndexMeta>> = HashMap::new();
+        let mut missed_vectors: HashMap<
+            String,
+            Vec<(extenddb_storage::vector_lifecycle::VectorIndexMeta, String)>,
+        > = HashMap::new();
         if stamp.is_some_and(|s| s.elapsed() > super::gsi_build::GRACE_WRITE) {
             for op in ops {
                 let name = transact_op_table_name(op);
                 if !missed.contains_key(name) {
-                    let found = super::gsi_build::missed_gsis(
+                    let (found, found_vectors) = super::gsi_build::missed_indexes(
                         &self.pool,
                         transact_op_table_id(op),
                         &table_indexes[name],
+                        &table_vector_metas[name],
                     )
                     .await
                     .map_err(cancel_all)?;
                     missed.insert(name.to_owned(), found);
+                    missed_vectors.insert(name.to_owned(), found_vectors);
                 }
             }
         }
@@ -348,6 +357,24 @@ impl PostgresEngine {
                 }
                 _ => 0,
             };
+            // The images are in hand here, so a missed vector index is maintained
+            // from them, as the indexes this transaction knew about were above.
+            let repair_n = repair_n
+                + match missed_vectors.get(transact_op_table_name(op)) {
+                    Some(m) if !m.is_empty() => crate::data::vector_index::maintain_vector_indexes(
+                        &mut tx,
+                        m,
+                        &key_info.table_id,
+                        &key_info.key_schema,
+                        &key_info.attribute_definitions,
+                        old_item.as_ref(),
+                        new_item.as_ref(),
+                        0,
+                    )
+                    .await
+                    .map_err(cancel_all)?,
+                    _ => 0,
+                };
             if n > 0 || vector_n > 0 || repair_n > 0 {
                 needs_notify = true;
             }

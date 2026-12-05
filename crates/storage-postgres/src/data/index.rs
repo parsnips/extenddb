@@ -42,6 +42,7 @@ pub(crate) fn sqlstate_message(e: &sqlx::Error) -> String {
 }
 
 /// Metadata for a single index, used during write-path GSI/LSI sync.
+#[derive(Clone)]
 pub(crate) struct IndexMeta {
     pub(super) index_id: String,
     pub(super) index_name: String,
@@ -84,9 +85,14 @@ pub(crate) fn fresh_attr_defs<'a>(
 /// Taken after the connection is acquired, not before: time spent waiting for the
 /// catalog pool is time before the read's snapshot, and counting it would send
 /// every write under a saturated pool back to that same pool for a second read.
+///
+/// With the write-path index cache on, a recent read may be returned in place of
+/// a new one. It comes with the stamp of the read that produced it, so the write
+/// is treated as one that read the catalog then; see [`super::index_cache`].
 pub(crate) async fn fetch_write_path_indexes(
     table_id: &str,
     pool: &sqlx::PgPool,
+    cache: &super::index_cache::WritePathIndexCache,
 ) -> Result<
     (
         Vec<IndexMeta>,
@@ -95,6 +101,11 @@ pub(crate) async fn fetch_write_path_indexes(
     ),
     StorageError,
 > {
+    if let Some((cached, stamp)) = cache.lookup(table_id) {
+        super::gsi_build::pause_after_index_read().await;
+        let (indexes, vector_metas) = (*cached).clone();
+        return Ok((indexes, vector_metas, stamp));
+    }
     let mut conn = pool
         .acquire()
         .await
@@ -104,6 +115,9 @@ pub(crate) async fn fetch_write_path_indexes(
     let vector_metas =
         crate::data::vector_index::fetch_vector_indexes_for_table(&mut *conn, table_id).await?;
     drop(conn);
+    let read = (indexes, vector_metas);
+    cache.fill(table_id, stamp, &read);
+    let (indexes, vector_metas) = read;
     super::gsi_build::pause_after_index_read().await;
     Ok((indexes, vector_metas, stamp))
 }

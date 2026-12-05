@@ -52,9 +52,10 @@ impl PostgresEngine {
         // tables are different databases. For a GSI it is closed by time instead:
         // the read's stamp lets a write that was slow to commit queue a repair
         // for any GSI it did not see (`gsi_build::fix_up_stale_write`), and a fast
-        // write is one the backfill sees. Vector indexes still have the window.
+        // write is one the backfill sees. Vector indexes are covered the same way.
         let (indexes, vector_metas, stamp) =
-            fetch_write_path_indexes(&key_info.table_id, &self.pool).await?;
+            fetch_write_path_indexes(&key_info.table_id, &self.pool, &self.write_path_index_cache)
+                .await?;
         // Read whenever anything can propagate, secondary or vector. Gating this on
         // the secondary set alone made a vector-only table ignore the configured
         // delay and apply its vector index inline, while a TransactWriteItems on the
@@ -221,8 +222,16 @@ impl PostgresEngine {
                 )
                 .await?;
 
-                async_enqueued +=
-                    fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, key).await?;
+                async_enqueued += fix_up_stale_write(
+                    &mut tx,
+                    &self.pool,
+                    stamp,
+                    key_info,
+                    &indexes,
+                    &vector_metas,
+                    key,
+                )
+                .await?;
 
                 tx.commit()
                     .await
@@ -384,8 +393,16 @@ impl PostgresEngine {
                 )
                 .await?;
 
-                async_enqueued +=
-                    fix_up_stale_write(&mut tx, &self.pool, stamp, key_info, &indexes, key).await?;
+                async_enqueued += fix_up_stale_write(
+                    &mut tx,
+                    &self.pool,
+                    stamp,
+                    key_info,
+                    &indexes,
+                    &vector_metas,
+                    key,
+                )
+                .await?;
 
                 tx.commit()
                     .await

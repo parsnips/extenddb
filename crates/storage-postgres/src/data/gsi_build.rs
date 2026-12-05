@@ -42,6 +42,14 @@
 //! suspended, the writer measures to a point after its write, and `UpdateTable`
 //! measures from after its commit returned.
 //!
+//! A vector index build relies on the same bound. Its backfill takes the same
+//! wait and barrier before its first page (`vector_index`), and a slow write
+//! maintains a vector index it did not know about in [`repair_vector_indexes`].
+//!
+//! The stamp need not be the write's own read. The write-path index cache
+//! (`index_cache`) hands a write the result of an earlier read with that read's
+//! stamp, which makes it a write that was slow to start; nothing above changes.
+//!
 //! One gap is left. A write that needs no transaction (a plain put or delete on
 //! a table it believed had no index) commits with its one statement, so if it
 //! only becomes slow after that decision, its repair goes in a separate
@@ -59,6 +67,7 @@ use extenddb_core::types::{
 };
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, sk_column_n};
+use extenddb_storage::vector_lifecycle::VectorIndexMeta;
 use sqlx::Row as _;
 
 use super::index::{
@@ -104,6 +113,15 @@ impl WriteStamp {
         match (self.0, clock_now()) {
             (Some(start), Some(now)) => now.saturating_sub(start),
             _ => Duration::MAX,
+        }
+    }
+
+    /// The earlier of two stamps. An unreadable one counts as the earlier, for
+    /// the same reason [`WriteStamp::elapsed`] reports it as long ago.
+    pub(crate) fn older(self, other: Self) -> Self {
+        match (self.0, other.0) {
+            (Some(a), Some(b)) => Self(Some(a.min(b))),
+            _ => Self(None),
         }
     }
 }
@@ -868,32 +886,121 @@ fn key_only(item: &Item, base_ks: &[KeySchemaElement]) -> Item {
 ///
 /// `known` is the index set the write read at `stamp`. Returns the number of rows
 /// queued, so the caller can wake the workers.
+///
+/// Vector indexes get the same treatment: one the write did not know about is
+/// maintained here, from the item's state under its row lock
+/// ([`repair_vector_indexes`]).
 pub(crate) async fn fix_up_stale_write(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     catalog: &sqlx::PgPool,
     stamp: WriteStamp,
     key_info: &TableKeyInfo,
     known: &[IndexMeta],
+    known_vectors: &[(VectorIndexMeta, String)],
     item: &Item,
 ) -> Result<usize, StorageError> {
     if stamp.elapsed() <= GRACE_WRITE {
         return Ok(0);
     }
-    let missed = missed_gsis(catalog, &key_info.table_id, known).await?;
-    queue_repairs(tx, key_info, &missed, item).await
+    let (missed, missed_vectors) =
+        missed_indexes(catalog, &key_info.table_id, known, known_vectors).await?;
+    let queued = queue_repairs(tx, key_info, &missed, item).await?;
+    Ok(queued + repair_vector_indexes(tx, key_info, &missed_vectors, item).await?)
 }
 
-/// The GSIs on a table now that are not in `known`.
-pub(crate) async fn missed_gsis(
+/// The GSIs and the vector indexes on a table now that the write did not know
+/// about, read on one catalog connection.
+pub(crate) async fn missed_indexes(
     catalog: &sqlx::PgPool,
     table_id: &str,
     known: &[IndexMeta],
-) -> Result<Vec<IndexMeta>, StorageError> {
-    let fresh = fetch_indexes_for_table(table_id, catalog).await?;
-    Ok(fresh
+    known_vectors: &[(VectorIndexMeta, String)],
+) -> Result<(Vec<IndexMeta>, Vec<(VectorIndexMeta, String)>), StorageError> {
+    let mut conn = catalog
+        .acquire()
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let gsis = fetch_indexes_for_table(table_id, &mut *conn)
+        .await?
         .into_iter()
         .filter(|idx| idx.index_type == "GSI" && !known.iter().any(|k| k.index_id == idx.index_id))
-        .collect())
+        .collect();
+    let vectors = crate::data::vector_index::fetch_vector_indexes_for_table(&mut *conn, table_id)
+        .await?
+        .into_iter()
+        .filter(|(meta, _)| {
+            !known_vectors
+                .iter()
+                .any(|(k, _)| k.index_id == meta.index_id)
+        })
+        .collect();
+    Ok((gsis, vectors))
+}
+
+/// Maintain the vector indexes in `missed` for one base key, from the item's
+/// state now.
+///
+/// The row is read `FOR UPDATE` rather than taken from the write's images, so
+/// the one function serves a write that is still in its transaction (it holds
+/// the lock already, and reads its own change) and one that committed without a
+/// transaction (the lock orders this against any later write to the item).
+///
+/// What is done with the state is what a write that had known the index would
+/// have done ([`maintain_vector_indexes`]): queued behind the build's hold while
+/// the index is `CREATING`, applied inline or queued once it is `ACTIVE`. At
+/// delay zero, because this is a repair and not a propagation.
+///
+/// [`maintain_vector_indexes`]: crate::data::vector_index::maintain_vector_indexes
+pub(crate) async fn repair_vector_indexes(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    key_info: &TableKeyInfo,
+    missed: &[(VectorIndexMeta, String)],
+    item: &Item,
+) -> Result<usize, StorageError> {
+    if missed.is_empty() {
+        return Ok(0);
+    }
+    let base_ks = &key_info.key_schema;
+    let attr_defs = &key_info.attribute_definitions;
+    let base_sks = all_sort_key_info(base_ks, attr_defs);
+    let key = key_from_item(item, base_ks, &base_sks)?;
+    let where_parts: Vec<String> = base_key_columns(&base_sks)
+        .iter()
+        .enumerate()
+        .map(|(i, c)| format!("{c} = ${}", i + 1))
+        .collect();
+    let sql = format!(
+        "SELECT item_data FROM {} WHERE {} FOR UPDATE",
+        data_table_name(&key_info.table_id),
+        where_parts.join(" AND ")
+    );
+    let current = bind_key(sqlx::query(sqlx::AssertSqlSafe(sql)), &key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(db_error)?
+        .map(|row| {
+            let json: serde_json::Value = row.try_get("item_data").map_err(db_error)?;
+            json_to_item(json)
+        })
+        .transpose()?;
+    let key_item = key_only(item, base_ks);
+    let queued = crate::data::vector_index::maintain_vector_indexes(
+        tx,
+        missed,
+        &key_info.table_id,
+        base_ks,
+        attr_defs,
+        Some(&key_item),
+        current.as_ref(),
+        0,
+    )
+    .await?;
+    tracing::debug!(
+        table_id = %key_info.table_id,
+        indexes = missed.len(),
+        "maintained vector indexes for a write that predates them"
+    );
+    Ok(queued)
 }
 
 /// Queue one repair row per index in `missed` for the item's base key.
@@ -1357,7 +1464,7 @@ impl crate::PostgresEngine {
     /// [`fix_up_stale_write`] for a write that ran without a transaction.
     ///
     /// That path is only taken when the write's catalog read found no index at
-    /// all, so every GSI the re-read finds is one it missed. The write has already
+    /// all, so every GSI and vector index the re-read finds is one it missed. The write has already
     /// committed, so the repair goes in its own transaction, and a failure is
     /// logged rather than returned: reporting an error for a write that happened
     /// would invite a retry of something that already took effect.
@@ -1373,12 +1480,14 @@ impl crate::PostgresEngine {
         let repaired = async {
             // Asked before a transaction is opened, so a slow write on a table
             // that still has no index costs one catalog read and nothing more.
-            let missed = missed_gsis(&self.pool, &key_info.table_id, &[]).await?;
-            if missed.is_empty() {
+            let (missed, missed_vectors) =
+                missed_indexes(&self.pool, &key_info.table_id, &[], &[]).await?;
+            if missed.is_empty() && missed_vectors.is_empty() {
                 return Ok(0);
             }
             let mut tx = self.data_pool.begin().await.map_err(db_error)?;
-            let n = queue_repairs(&mut tx, key_info, &missed, item).await?;
+            let mut n = queue_repairs(&mut tx, key_info, &missed, item).await?;
+            n += repair_vector_indexes(&mut tx, key_info, &missed_vectors, item).await?;
             tx.commit().await.map_err(db_error)?;
             Ok::<usize, StorageError>(n)
         }
@@ -1392,7 +1501,7 @@ impl crate::PostgresEngine {
             }
             Err(e) => tracing::error!(
                 table_id = %key_info.table_id,
-                "could not queue a GSI repair for a slow write; the index may miss this item \
+                "could not queue an index repair for a slow write; the index may miss this item \
                  until it is written again: {e}"
             ),
         }

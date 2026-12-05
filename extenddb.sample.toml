@@ -89,6 +89,20 @@
                                 # DynamoDB request makes concurrent authz queries
                                 # — size this to match expected concurrency.
 
+# write_path_index_cache_ttl_ms = 250
+                                # How long, in milliseconds, an item write may
+                                # reuse a table's index definitions (secondary
+                                # and vector) instead of reading them from the
+                                # catalog. Unset or 0: every write reads them,
+                                # which is two statements and a catalog pool
+                                # checkout per write. Maximum 250; a larger
+                                # value is clamped with a startup warning. For
+                                # up to this long after an index is created,
+                                # deleted or changed, a write may act on the
+                                # previous definitions. That is safe: an index
+                                # being built waits for or repairs such writes,
+                                # whichever server or command made the change.
+
 [storage.mongodb]
 # MongoDB connection string. Requires a replica set (even single-node).
 # connection_string = "mongodb://localhost:27017/?replicaSet=rs0"

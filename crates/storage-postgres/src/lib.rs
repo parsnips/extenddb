@@ -82,6 +82,8 @@ pub use data::gsi_build::reconcile_creating_gsis;
 /// a GSI created in between. Hidden because no deployment path calls it.
 #[doc(hidden)]
 pub use data::gsi_build::{PauseWrites, pause_writes_for_tests};
+/// The largest TTL the write-path index cache accepts.
+pub use data::index_cache::MAX_TTL as WRITE_PATH_INDEX_CACHE_MAX_TTL;
 /// Apply one queued vector row from its own context.
 ///
 /// Reachable so an integration test can drive the classification the propagation
@@ -288,6 +290,10 @@ pub struct PostgresEngine {
     /// This is only a fallback for when the live read fails; the write path
     /// reads the setting live so a runtime change applies to the next write.
     pub index_propagation_delay_cache: Arc<std::sync::atomic::AtomicU64>,
+    /// The write path's short-lived cache of index definitions. Off unless
+    /// `storage.postgres.write_path_index_cache_ttl_ms` is set; see
+    /// `data::index_cache`.
+    pub(crate) write_path_index_cache: Arc<data::index_cache::WritePathIndexCache>,
     /// Whether the data database has the pgvector extension, probed once at
     /// construction.
     ///
@@ -485,6 +491,7 @@ impl PostgresEngine {
             index_propagation_delay_cache: Arc::new(std::sync::atomic::AtomicU64::new(
                 initial_gsi_delay,
             )),
+            write_path_index_cache: Arc::default(),
             vector_capable,
             serving: None,
             snapshot_open_slots: Arc::new(tokio::sync::Semaphore::new(snapshot_slot_count(
@@ -495,6 +502,18 @@ impl PostgresEngine {
             #[cfg(feature = "test-hooks")]
             drop_attempts: Arc::default(),
         })
+    }
+
+    /// Let the write path reuse a table's index definitions for up to `ttl`
+    /// instead of reading them from the catalog on every item write. `None` or
+    /// zero reads them on every write, which is the default. A TTL above
+    /// [`WRITE_PATH_INDEX_CACHE_MAX_TTL`] is clamped to it. Returns the TTL in
+    /// effect. See `data::index_cache` for why a cached read is safe.
+    pub fn set_write_path_index_cache_ttl(
+        &self,
+        ttl: Option<std::time::Duration>,
+    ) -> Option<std::time::Duration> {
+        self.write_path_index_cache.set_ttl(ttl)
     }
 
     /// Start the async GSI worker tasks (D-4).
@@ -897,6 +916,12 @@ fn server_components_factory(
         job_floor,
         options.max_concurrent_jobs,
     );
+    let write_path_index_cache_ttl = config
+        .as_any()
+        .downcast_ref::<crate::config::PostgresStorageConfig>()
+        .and_then(|c| c.write_path_index_cache_ttl_ms)
+        .filter(|&ms| ms > 0)
+        .map(|ms| std::time::Duration::from_millis(u64::from(ms)));
     let region = region.to_string();
     let mut options = options;
     let key_source = std::mem::take(&mut options.key_source);
@@ -939,6 +964,24 @@ fn server_components_factory(
         })?;
         drop(data_connection);
         engine.serving = Some(Arc::new(registration));
+        if let Some(requested) = write_path_index_cache_ttl {
+            let applied = engine
+                .set_write_path_index_cache_ttl(Some(requested))
+                .unwrap_or_default();
+            if applied < requested {
+                tracing::warn!(
+                    "storage.postgres.write_path_index_cache_ttl_ms = {} is above the maximum of \
+                     {}; clamping to {}",
+                    requested.as_millis(),
+                    applied.as_millis(),
+                    applied.as_millis()
+                );
+            }
+            tracing::info!(
+                "write-path index cache on: index definitions are reused for up to {} ms",
+                applied.as_millis()
+            );
+        }
 
         // The startup recovery is a server's; a command reading beside one,
         // or one that writes beside the live servers (`backup purge`,
