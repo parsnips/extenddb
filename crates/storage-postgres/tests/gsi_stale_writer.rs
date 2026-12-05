@@ -1,7 +1,7 @@
 // Copyright 2026 ExtendDB contributors
 // SPDX-License-Identifier: Apache-2.0
-//! A write that read the catalog before a GSI existed and wrote its item after
-//! the GSI's backfill had passed it.
+//! A write that read the catalog before a GSI or a vector index existed and wrote
+//! its item after the index's backfill had passed it.
 //!
 //! The catalog and the data tables are separate databases, so nothing in the
 //! write's transaction can tell it about the new index. The write notices that it
@@ -40,6 +40,8 @@ const TABLE: &str = "t_gsi_online_build";
 
 struct Scratch {
     engine: PostgresEngine,
+    /// Whether the server has pgvector.
+    vectors: bool,
     db: PgPool,
     admin: PgPool,
     db_name: String,
@@ -52,6 +54,7 @@ impl Scratch {
             db,
             admin,
             db_name,
+            ..
         } = self;
         drop(engine);
         db.close().await;
@@ -147,6 +150,11 @@ async fn scratch() -> Scratch {
         .execute(&db)
         .await
         .expect("seed the account row");
+    // For the vector case below; a server without pgvector skips it.
+    let vectors = sqlx::query("CREATE EXTENSION IF NOT EXISTS vector")
+        .execute(&db)
+        .await
+        .is_ok();
     let engine = PostgresEngine::new(
         &PostgresConfig {
             connection_string: url,
@@ -160,6 +168,7 @@ async fn scratch() -> Scratch {
     .start_gsi_workers();
     Scratch {
         engine,
+        vectors,
         db,
         admin,
         db_name,
@@ -363,6 +372,151 @@ async fn drive(at: PauseWrites, conditional: bool) {
     s.cleanup().await;
 }
 
+fn with_emb(mut it: Item, a: u32) -> Item {
+    it.insert(
+        "emb".to_owned(),
+        AttributeValue::L(vec![
+            AttributeValue::N(a.to_string()),
+            AttributeValue::N("1".to_owned()),
+        ]),
+    );
+    it
+}
+
+/// `(base_pk, base_sk, vector)` for every row of the vector index.
+async fn vector_rows(db: &PgPool, index_id: &str) -> BTreeSet<(String, String, String)> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT base_pk, base_sk_n::text, embedding::text FROM \"_ddb_vec_{index_id}\""
+    )))
+    .fetch_all(db)
+    .await
+    .expect("read the vector table");
+    rows.into_iter().collect()
+}
+
+/// The same triple for every base item carrying `emb`.
+async fn expected_vector_rows(db: &PgPool, table_id: &str) -> BTreeSet<(String, String, String)> {
+    let rows: Vec<(String, String, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT pk, sk_n::text, \
+                '[' || (item_data->'emb'->'L'->0->>'N') || ',' || (item_data->'emb'->'L'->1->>'N') \
+                || ']' \
+         FROM \"_ddb_{table_id}\" WHERE item_data ? 'emb'"
+    )))
+    .fetch_all(db)
+    .await
+    .expect("read the base table");
+    rows.into_iter().collect()
+}
+
+/// [`drive`] for a vector index: the same three late writes, against an index
+/// whose backfill has finished by the time they land. Returns `false` when the
+/// server has no pgvector.
+async fn drive_vector(at: PauseWrites, conditional: bool) -> bool {
+    let s = scratch().await;
+    if !s.vectors {
+        s.cleanup().await;
+        return false;
+    }
+    let key_info = create_table(&s).await;
+    for n in 0..10 {
+        put(&s, &key_info, with_emb(item(n, None, None), 3)).await;
+    }
+
+    // Longer than for a GSI: the vector build is detached from the request, and
+    // the writes must still be paused when it publishes.
+    pause_writes_for_tests(at, Duration::from_millis(6_000));
+    let ki = key_info.clone();
+    let maps = ExpressionMaps::default();
+    let cond = extenddb_core::expression::parse_condition(
+        &extenddb_core::expression::tokenize("attribute_exists(pk)").expect("tokenize"),
+    )
+    .expect("parse");
+    let published = std::sync::atomic::AtomicBool::new(false);
+    let writes = async {
+        let a = s.engine.put_item(
+            &ki,
+            with_emb(item(100, None, None), 7),
+            false,
+            None,
+            &maps,
+            None,
+        );
+        let b = s.engine.put_item(
+            &ki,
+            with_emb(item(1, None, None), 9),
+            false,
+            conditional.then_some(&cond),
+            &maps,
+            None,
+        );
+        let key2 = item(2, None, None);
+        let c = s
+            .engine
+            .delete_item(&ki, &key2, false, conditional.then_some(&cond), &maps, None);
+        let (a, b, c) = tokio::join!(a, b, c);
+        a.expect("late put");
+        b.expect("late overwrite");
+        c.expect("late delete");
+        assert!(
+            published.load(std::sync::atomic::Ordering::Relaxed),
+            "the writes were meant to land after the index was published"
+        );
+    };
+    let build = async {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let input: UpdateTableInput = serde_json::from_value(serde_json::json!({
+            "TableName": TABLE,
+            "VectorIndexUpdates": [{"Create": {
+                "IndexName": "vidx",
+                "Dimensions": 2,
+                "DistanceFunction": "COSINE",
+                "VectorAttribute": {"AttributeName": "emb"},
+                "Projection": {"ProjectionType": "ALL"},
+            }}],
+        }))
+        .expect("build the UpdateTable input");
+        s.engine
+            .update_table(ACCOUNT, input)
+            .await
+            .expect("add the vector index");
+        for _ in 0..200 {
+            let status: String = sqlx::query_scalar(
+                "SELECT index_status FROM vector_indexes WHERE index_name = 'vidx'",
+            )
+            .fetch_one(&s.db)
+            .await
+            .expect("read the vector index status");
+            if status == "ACTIVE" {
+                published.store(true, std::sync::atomic::Ordering::Relaxed);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    };
+    tokio::join!(writes, build);
+    pause_writes_for_tests(at, Duration::ZERO);
+
+    let (table_id, index_id): (String, String) =
+        sqlx::query_as("SELECT table_id, index_id FROM vector_indexes WHERE index_name = 'vidx'")
+            .fetch_one(&s.db)
+            .await
+            .expect("look up the vector index");
+    for _ in 0..100 {
+        if vector_rows(&s.db, &index_id).await == expected_vector_rows(&s.db, &table_id).await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        vector_rows(&s.db, &index_id).await,
+        expected_vector_rows(&s.db, &table_id).await,
+        "the writes that missed the vector index were repaired ({at:?}, conditional: \
+         {conditional})"
+    );
+    s.cleanup().await;
+    true
+}
+
 #[tokio::test]
 async fn writes_that_missed_a_new_gsi_are_repaired() {
     let test = "writes_that_missed_a_new_gsi_are_repaired";
@@ -383,4 +537,12 @@ async fn writes_that_missed_a_new_gsi_are_repaired() {
     drive(PauseWrites::AfterIndexRead, false).await;
     // Other conditional writes take a transaction regardless.
     drive(PauseWrites::AfterIndexRead, true).await;
+    // The same three paths for a vector index, which is repaired from the item's
+    // state rather than through a queued key.
+    if !drive_vector(PauseWrites::BeforeAutocommitStatement, false).await {
+        eprintln!("SKIP the vector cases of {test}: the PostgreSQL server has no pgvector.");
+        return;
+    }
+    drive_vector(PauseWrites::AfterIndexRead, false).await;
+    drive_vector(PauseWrites::AfterIndexRead, true).await;
 }
