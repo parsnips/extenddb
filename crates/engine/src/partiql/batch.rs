@@ -27,6 +27,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use futures::StreamExt;
+use futures::future::BoxFuture;
 use serde_json::{Map, Value, json};
 
 use extenddb_core::error::DynamoDbError;
@@ -212,70 +214,58 @@ pub(super) async fn run(
     // Two statements naming the same item fail the whole request.
     detect_duplicate_keys(&parsed, &translations)?;
 
-    // Execute positionally.
-    let mut responses: Vec<Value> = Vec::with_capacity(parsed.len());
-    let mut capacity = CapacityList::default();
+    // Execute, and answer positionally. Reads run one after another. So do
+    // writes, unless `limits.batch_write_concurrency` lets several
+    // run at once: no two statements of a batch name one item, and each
+    // commits on its own, so the statements do not depend on each other's
+    // order. The answers and the capacity are folded in statement order
+    // either way.
+    let concurrency = if writes > 0 {
+        ctx.limits.batch_write_concurrency.max(1)
+    } else {
+        1
+    };
+    // Boxed, and gathered before any runs: a future does nothing until it is
+    // polled.
+    let mut pending: Vec<BoxFuture<'_, Result<Answer, DynamoDbError>>> =
+        Vec::with_capacity(parsed.len());
     for ((p, translation), key_info) in parsed.into_iter().zip(translations).zip(&key_infos) {
-        if let Some(msg) = p.parse_err {
-            responses.push(StatementError::parse(msg).into_entry(None));
-            continue;
+        pending.push(Box::pin(run_statement(
+            ctx,
+            p,
+            translation,
+            key_info.as_ref(),
+            rcc,
+        )));
+    }
+    let answers: Vec<Result<Answer, DynamoDbError>> = if concurrency == 1 {
+        let mut answers = Vec::with_capacity(pending.len());
+        for statement in pending {
+            let answer = statement.await;
+            // A fault fails the request, and no later statement runs.
+            let fault = answer.is_err();
+            answers.push(answer);
+            if fault {
+                break;
+            }
         }
-        let stmt = p.stmt.expect("non-parse-error statement is Some");
-        let translation = translation.expect("a statement that parsed is translated");
-        let table = common::statement_table(&stmt).to_owned();
-        let mut req = p.req;
-        req.return_consumed_capacity = rcc.map(str::to_owned);
-
-        // Each statement is authorized at its place among its checks (see
-        // `authorize::gate`). A refused statement's entry carries the
-        // refusal and its table, and the others run (measured 2026-11-03).
-        let mut gate = Gate::new(ctx, &stmt, key_info.as_ref(), &req, Surface::Batch);
-        let key = match translation {
-            Translation::Runs { key } => key,
-            Translation::Untranslated(error) => {
-                let answer = gate.settle(Err::<Value, _>(error)).await?;
-                responses.push(refusal_entry(answer, false, &table));
-                continue;
-            }
-            Translation::Refused { error, names_table } => {
-                let answer = gate.settle(Err::<Value, _>(error)).await?;
-                responses.push(refusal_entry(answer, names_table, &table));
-                continue;
-            }
-        };
-        let result = match &stmt {
-            Statement::Select(_) => {
-                let key = key.clone().expect("a read that runs names its item");
-                execute_read(ctx, &req, &table, key, &mut gate).await
-            }
-            _ => write::run(ctx, &stmt, &req, &mut gate).await,
-        };
-        // Every error of a statement that reached its item names the table:
-        // a failed condition, a duplicate key, a key value past its size
-        // limit, an update the item cannot take (measured 2026-11-02 for the
-        // key size, 2026-11-05 for the others).
-        let reached_item = result.is_err() && gate.decided();
-        let entry = match gate.settle(result).await? {
-            Ok(result) => {
-                capacity.add(&result.body);
-                match &stmt {
-                    Statement::Select(select) => read_entry(select, &table, &result.body),
-                    _ => write_entry(&table, &result.body),
-                }
-            }
-            Err(error) if reached_item => {
-                if rcc.is_some()
-                    && !stmt.is_read()
-                    && is_charged_failure(&error)
-                    && let (Some(key_info), Some(key)) = (key_info, &key)
-                {
-                    capacity.add_failed(&table, failed_write_units(ctx, key_info, key).await?);
-                }
-                StatementError::from_item_error(&error).into_entry(Some(&table))
-            }
-            Err(error) => StatementError::from_error(&error).into_entry(Some(&table)),
-        };
-        responses.push(entry);
+        answers
+    } else {
+        futures::stream::iter(pending)
+            .buffered(concurrency)
+            .collect()
+            .await
+    };
+    let mut responses: Vec<Value> = Vec::with_capacity(answers.len());
+    let mut capacity = CapacityList::default();
+    for answer in answers {
+        let answer = answer?;
+        match answer.capacity {
+            Charge::None => {}
+            Charge::Of(body) => capacity.add(&body),
+            Charge::Failed { table, units } => capacity.add_failed(&table, units),
+        }
+        responses.push(answer.entry);
     }
 
     let mut out = Map::new();
@@ -286,6 +276,117 @@ pub(super) async fn run(
     Ok(DispatchResult {
         body: Value::Object(out),
         metrics: DispatchMetrics::default(),
+    })
+}
+
+/// One statement's answer: its `Responses` entry and what it adds to the
+/// batch's `ConsumedCapacity`.
+struct Answer {
+    entry: Value,
+    capacity: Charge,
+}
+
+/// What a statement adds to the batch's `ConsumedCapacity`.
+enum Charge {
+    None,
+    /// The `ConsumedCapacity` of this sub-operation response.
+    Of(Value),
+    /// The units of a write on `table` that failed at its item.
+    Failed {
+        table: String,
+        units: f64,
+    },
+}
+
+impl Answer {
+    fn uncharged(entry: Value) -> Self {
+        Self {
+            entry,
+            capacity: Charge::None,
+        }
+    }
+}
+
+/// Run one statement of a batch and build its answer. The error is a fault
+/// that fails the request.
+async fn run_statement(
+    ctx: &OperationContext,
+    p: Parsed,
+    translation: Option<Translation>,
+    key_info: Option<&TableKeyInfo>,
+    rcc: Option<&str>,
+) -> Result<Answer, DynamoDbError> {
+    if let Some(msg) = p.parse_err {
+        return Ok(Answer::uncharged(
+            StatementError::parse(msg).into_entry(None),
+        ));
+    }
+    let stmt = p.stmt.expect("non-parse-error statement is Some");
+    let translation = translation.expect("a statement that parsed is translated");
+    let table = common::statement_table(&stmt).to_owned();
+    let mut req = p.req;
+    req.return_consumed_capacity = rcc.map(str::to_owned);
+
+    // Each statement is authorized at its place among its checks (see
+    // `authorize::gate`). A refused statement's entry carries the
+    // refusal and its table, and the others run (measured 2026-11-03).
+    let mut gate = Gate::new(ctx, &stmt, key_info, &req, Surface::Batch);
+    let key = match translation {
+        Translation::Runs { key } => key,
+        Translation::Untranslated(error) => {
+            let answer = gate.settle(Err::<Value, _>(error)).await?;
+            return Ok(Answer::uncharged(refusal_entry(answer, false, &table)));
+        }
+        Translation::Refused { error, names_table } => {
+            let answer = gate.settle(Err::<Value, _>(error)).await?;
+            return Ok(Answer::uncharged(refusal_entry(
+                answer,
+                names_table,
+                &table,
+            )));
+        }
+    };
+    let result = match &stmt {
+        Statement::Select(_) => {
+            let key = key.clone().expect("a read that runs names its item");
+            execute_read(ctx, &req, &table, key, &mut gate).await
+        }
+        _ => write::run(ctx, &stmt, &req, &mut gate).await,
+    };
+    // Every error of a statement that reached its item names the table:
+    // a failed condition, a duplicate key, a key value past its size
+    // limit, an update the item cannot take (measured 2026-11-02 for the
+    // key size, 2026-11-05 for the others).
+    let reached_item = result.is_err() && gate.decided();
+    Ok(match gate.settle(result).await? {
+        Ok(result) => Answer {
+            entry: match &stmt {
+                Statement::Select(select) => read_entry(select, &table, &result.body),
+                _ => write_entry(&table, &result.body),
+            },
+            capacity: Charge::Of(result.body),
+        },
+        Err(error) if reached_item => {
+            let capacity = if rcc.is_some()
+                && !stmt.is_read()
+                && is_charged_failure(&error)
+                && let (Some(key_info), Some(key)) = (key_info, &key)
+            {
+                Charge::Failed {
+                    units: failed_write_units(ctx, key_info, key).await?,
+                    table: table.clone(),
+                }
+            } else {
+                Charge::None
+            };
+            Answer {
+                entry: StatementError::from_item_error(&error).into_entry(Some(&table)),
+                capacity,
+            }
+        }
+        Err(error) => {
+            Answer::uncharged(StatementError::from_error(&error).into_entry(Some(&table)))
+        }
     })
 }
 
