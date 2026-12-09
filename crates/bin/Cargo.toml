@@ -41,6 +41,9 @@ dev-mode = ["extenddb-app/dev-mode"]
 # Use mimalloc as the global allocator in place of the system allocator. Off by
 # default. See ADR-0030 for the measurements.
 mimalloc = ["dep:mimalloc"]
+# Multi-row puts on the PostgreSQL backend (`storage.postgres.put_batching`).
+# Off by default. It has no effect on a build of another backend.
+put-batching = ["extenddb-storage-postgres?/put-batching"]
 
 [dependencies]
 extenddb-app = { workspace = true }

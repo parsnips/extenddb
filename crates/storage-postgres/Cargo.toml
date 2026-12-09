@@ -25,6 +25,10 @@ test-util = ["extenddb-storage/test-util"]
 # those tests and turns on core's feature, which compiles core's grammar
 # module for every crate of the build.
 search-inequality-filters = ["extenddb-core/search-inequality-filters"]
+# Multi-row puts: compiles `extenddb-put-batcher` and the code that hands it
+# the autocommit puts. Off by default. With it on, the puts are still written
+# one at a time unless `storage.postgres.put_batching` is set.
+put-batching = ["dep:extenddb-put-batcher"]
 
 [dev-dependencies]
 # The storage-level vector control-plane tests drive the engine directly against
@@ -35,7 +39,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 extenddb-storage = { path = "../storage", features = ["test-util"] }
 # The crate's own tests need `test-hooks` and `test-util`; a dev-dependency on
 # itself turns both features on for test builds only.
-extenddb-storage-postgres = { path = ".", features = ["test-hooks", "test-util"] }
+extenddb-storage-postgres = { path = ".", features = ["test-hooks", "test-util", "put-batching"] }
 # The store identity tests run the engine's checks over two engines on one
 # scratch catalog and two filesystem stores.
 extenddb-engine = { path = "../engine" }
@@ -47,6 +51,7 @@ anyhow = { workspace = true }
 extenddb-core = { workspace = true }
 extenddb-storage = { workspace = true }
 extenddb-auth = { workspace = true }
+extenddb-put-batcher = { workspace = true, optional = true }
 futures = { workspace = true }
 sqlx = { workspace = true }
 pgvector = { workspace = true }

@@ -144,6 +144,8 @@ mod delete_item;
 pub(crate) mod gsi_build;
 pub(crate) mod index;
 pub(crate) mod index_cache;
+#[cfg(feature = "put-batching")]
+pub(crate) mod put_batch;
 mod put_item;
 mod query;
 mod query_scan;

@@ -311,6 +311,11 @@ pub struct PostgresEngine {
     /// (`storage.postgres.create_only_puts`, on by default). Off, such a put
     /// takes the transaction path, as every conditional put did before.
     pub(crate) create_only_puts: bool,
+    /// Gathers the autocommit puts into multi-row statements
+    /// (`storage.postgres.put_batching`, off by default). `None` writes each
+    /// put as its own statement.
+    #[cfg(feature = "put-batching")]
+    pub(crate) put_batcher: Option<Arc<data::put_batch::PutBatcher>>,
     /// The serving registration a server holds for its life, so `migrate
     /// --yes` refuses while it serves, and takes again after the database
     /// ended its session. `None` outside a server.
@@ -499,6 +504,8 @@ impl PostgresEngine {
             write_path_index_cache: Arc::default(),
             vector_capable,
             create_only_puts: true,
+            #[cfg(feature = "put-batching")]
+            put_batcher: None,
             serving: None,
             snapshot_open_slots: Arc::new(tokio::sync::Semaphore::new(snapshot_slot_count(
                 pool_size,
@@ -564,6 +571,21 @@ impl PostgresEngine {
     #[must_use]
     pub fn with_create_only_puts(mut self, enabled: bool) -> Self {
         self.create_only_puts = enabled;
+        self
+    }
+
+    /// Write the autocommit puts that wait together as multi-row statements
+    /// (`storage.postgres.put_batching`): at most `max_rows` puts to a
+    /// statement, at most `max_flushers` statements in flight per table and
+    /// kind of put. Off unless this turns it on. See `data::put_batch`.
+    #[cfg(feature = "put-batching")]
+    #[must_use]
+    pub fn with_put_batching(mut self, max_rows: usize, max_flushers: usize) -> Self {
+        self.put_batcher = Some(data::put_batch::PutBatcher::new(
+            self.data_pool.clone(),
+            max_rows,
+            max_flushers,
+        ));
         self
     }
 
@@ -918,6 +940,18 @@ fn server_components_factory(
         .as_any()
         .downcast_ref::<PostgresStorageConfig>()
         .is_none_or(|c| c.create_only_puts);
+    let put_batching = config
+        .as_any()
+        .downcast_ref::<PostgresStorageConfig>()
+        .filter(|c| c.put_batching)
+        .map(|c| {
+            (
+                c.put_batch_max_rows
+                    .unwrap_or(crate::config::DEFAULT_PUT_BATCH_MAX_ROWS),
+                c.put_batch_flushers
+                    .unwrap_or(crate::config::DEFAULT_PUT_BATCH_FLUSHERS),
+            )
+        });
     // Both pools admit the jobs the instance may run at once (the rule is
     // `pool_size_for_jobs`'s).
     let job_floor =
@@ -982,6 +1016,24 @@ fn server_components_factory(
         })?
         .with_create_only_puts(create_only_puts);
         drop(data_connection);
+        if let Some((max_rows, max_flushers)) = put_batching {
+            #[cfg(feature = "put-batching")]
+            {
+                engine = engine.with_put_batching(max_rows as usize, max_flushers as usize);
+                tracing::info!(
+                    "put batching on: up to {max_rows} puts to a statement, up to \
+                     {max_flushers} statements in flight per table"
+                );
+            }
+            #[cfg(not(feature = "put-batching"))]
+            {
+                let _ = (max_rows, max_flushers);
+                tracing::warn!(
+                    "storage.postgres.put_batching is set, but this build does not have the \
+                     put-batching feature; puts are written one at a time"
+                );
+            }
+        }
         engine.serving = Some(Arc::new(registration));
         if let Some(requested) = write_path_index_cache_ttl {
             let applied = engine

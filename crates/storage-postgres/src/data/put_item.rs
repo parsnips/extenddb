@@ -293,11 +293,32 @@ impl PostgresEngine {
                     Ok(None)
                 }
             } else if create_only {
-                self.insert_absent(&ddb_table, &pk_text, Some((sk_col, &sk)), &item_json)
-                    .await?;
+                let key = Some((sk_col, &sk));
+                if let Some(item_json) = self
+                    .put_with_batch(
+                        PutKind::CreateOnly,
+                        &ddb_table,
+                        &pk_text,
+                        key,
+                        item_json,
+                        &item,
+                    )
+                    .await?
+                {
+                    self.insert_absent(&ddb_table, &pk_text, key, &item_json)
+                        .await?;
+                }
                 self.fix_up_autocommit(stamp, key_info, &item).await;
                 Ok(None)
             } else {
+                let key = Some((sk_col, &sk));
+                let Some(item_json) = self
+                    .put_with_batch(PutKind::Upsert, &ddb_table, &pk_text, key, item_json, &item)
+                    .await?
+                else {
+                    self.fix_up_autocommit(stamp, key_info, &item).await;
+                    return Ok(None);
+                };
                 let upsert_sql = format!(
                     "INSERT INTO {ddb_table} (pk, {sk_col}, item_data) VALUES ($1, $2, $3) \
                      ON CONFLICT (pk, {sk_col}) DO UPDATE SET item_data = EXCLUDED.item_data"
@@ -482,11 +503,37 @@ impl PostgresEngine {
                     Ok(None)
                 }
             } else if create_only {
-                self.insert_absent(&ddb_table, &pk_text, None, &item_json)
-                    .await?;
+                if let Some(item_json) = self
+                    .put_with_batch(
+                        PutKind::CreateOnly,
+                        &ddb_table,
+                        &pk_text,
+                        None,
+                        item_json,
+                        &item,
+                    )
+                    .await?
+                {
+                    self.insert_absent(&ddb_table, &pk_text, None, &item_json)
+                        .await?;
+                }
                 self.fix_up_autocommit(stamp, key_info, &item).await;
                 Ok(None)
             } else {
+                let Some(item_json) = self
+                    .put_with_batch(
+                        PutKind::Upsert,
+                        &ddb_table,
+                        &pk_text,
+                        None,
+                        item_json,
+                        &item,
+                    )
+                    .await?
+                else {
+                    self.fix_up_autocommit(stamp, key_info, &item).await;
+                    return Ok(None);
+                };
                 let upsert_sql = format!(
                     "INSERT INTO {ddb_table} (pk, item_data) VALUES ($1, $2) \
                      ON CONFLICT (pk) DO UPDATE SET item_data = EXCLUDED.item_data"
@@ -553,7 +600,50 @@ impl PostgresEngine {
 /// bound as `UpdateItem`.
 const MAX_CREATE_RACE_ATTEMPTS: u32 = 5;
 
+/// Which of the two autocommit puts a put is. Without the `put-batching`
+/// feature nothing reads it.
+#[cfg(feature = "put-batching")]
+use super::put_batch::PutKind;
+#[cfg(not(feature = "put-batching"))]
+#[derive(Clone, Copy)]
+enum PutKind {
+    Upsert,
+    CreateOnly,
+}
+
 impl PostgresEngine {
+    /// Hand an autocommit put to its multi-row statement
+    /// (`storage.postgres.put_batching`; see `data::put_batch`). `None` when
+    /// the statement wrote the put. Otherwise the put is not written and the
+    /// caller writes `item_json`, which is handed back, on the single-row
+    /// path: put batching is off, a create-only put found its item, or the
+    /// statement failed.
+    #[cfg_attr(not(feature = "put-batching"), allow(clippy::unused_async))]
+    async fn put_with_batch(
+        &self,
+        kind: PutKind,
+        ddb_table: &str,
+        pk: &str,
+        sk: Option<(&'static str, &SortKeyValue)>,
+        item_json: serde_json::Value,
+        item: &Item,
+    ) -> Result<Option<serde_json::Value>, StorageError> {
+        #[cfg(feature = "put-batching")]
+        if let Some(batcher) = &self.put_batcher {
+            super::gsi_build::pause_before_autocommit_statement().await;
+            return match batcher.put(kind, ddb_table, pk, sk, item_json).await {
+                Ok(written) => Ok(written),
+                // The outcome is lost and the item with it. Both kinds of put
+                // may be repeated, so the single-row path answers.
+                Err(super::put_batch::Lost) => serde_json::to_value(item)
+                    .map(Some)
+                    .map_err(|e| StorageError::Internal(e.to_string())),
+            };
+        }
+        let _ = (kind, ddb_table, pk, sk, item);
+        Ok(Some(item_json))
+    }
+
     /// A create-only put without a transaction: one `INSERT ... ON CONFLICT DO
     /// NOTHING` of the item, keyed on `pk` and, on a table with a sort key, on
     /// `sk` (its column and value). A row inserted means the item did not

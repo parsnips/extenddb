@@ -13,6 +13,7 @@ resolver = "3"
 members = [
     "crates/core",
     "crates/cache",
+    "crates/put-batcher",
     "crates/backup-store",
     "crates/engine",
     "crates/storage",
@@ -48,6 +49,7 @@ homepage = "https://extenddb.org/"
 # no version, so that cargo drops them from the published manifests.
 extenddb-core = { path = "crates/core", version = "=1.1.0" }
 extenddb-cache = { path = "crates/cache", version = "=1.1.0" }
+extenddb-put-batcher = { path = "crates/put-batcher", version = "=1.1.0" }
 extenddb-backup-store = { path = "crates/backup-store", version = "=1.1.0" }
 # The engine entry turns default features off so that a member can choose
 # them: `server` asks for `default`, the WebAssembly adapter asks for none.

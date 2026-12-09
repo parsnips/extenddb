@@ -439,7 +439,10 @@ impl Bootstrapper for PostgresBootstrapper {
 connection_string = "{}"
 # pool_size = 20                 # Max connections for data operations (default 20, min 10)
 # catalog_pool_size =            # Max connections for management/catalog ops (defaults to pool_size, min 10)
-# create_only_puts = true        # A PutItem with only attribute_not_exists on the key is one INSERT, no transaction"#,
+# create_only_puts = true        # A PutItem with only attribute_not_exists on the key is one INSERT, no transaction
+# put_batching = false           # Write puts that wait together as one multi-row INSERT (needs the put-batching build feature)
+# put_batch_max_rows = 100       # Most puts in one multi-row INSERT
+# put_batch_flushers = 1         # Most multi-row INSERTs in flight per table"#,
             self.catalog_connection_url()
         )
     }
