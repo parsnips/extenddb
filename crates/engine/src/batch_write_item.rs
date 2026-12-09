@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use futures::future::BoxFuture;
+
 use serde_json::Value;
 
 use extenddb_core::error::DynamoDbError;
@@ -203,65 +205,46 @@ async fn write_batch(
     // logged once per batch below.
     let mut last_error = String::new();
 
-    'tables: for (table_index, ((table_name, reqs), key_info)) in
-        tables.iter().zip(&key_infos).enumerate()
-    {
-        let table_name = *table_name;
-        let view_type = stream_capture::stream_view_type(key_info);
-
-        for (request_index, wr) in reqs.iter().enumerate() {
-            let stream = view_type.map(|vt| extenddb_storage::StreamCapture {
-                view_type: vt,
-                user_identity: None,
-                region: region.clone(),
-            });
-            let need_old_for_stream = stream.is_some();
-
-            let (item_or_key, item_wcu, written) = match (&wr.put_request, &wr.delete_request) {
-                (Some(put), None) => {
-                    let item_wcu =
-                        capacity_helpers::write_capacity_units(item_size_bytes(&put.item));
-                    let written = data
-                        .put_item(
-                            key_info,
-                            put.item.clone(),
-                            need_old_for_stream || want_index_cc,
-                            None,
-                            &empty_maps,
-                            stream.as_ref(),
-                        )
-                        .await;
-                    (
-                        &put.item,
-                        item_wcu,
-                        written.map(|old| (old, Some(&put.item))),
-                    )
-                }
-                (None, Some(del)) => {
-                    // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes,
-                    // but old item size is not available here. Using key size as lower bound.
-                    let item_wcu =
-                        capacity_helpers::write_capacity_units(item_size_bytes(&del.key));
-                    let written = data
-                        .delete_item(
-                            key_info,
-                            &del.key,
-                            need_old_for_stream || want_index_cc,
-                            None,
-                            &empty_maps,
-                            stream.as_ref(),
-                        )
-                        .await;
-                    (&del.key, item_wcu, written.map(|old| (old, None)))
-                }
-                (None, None) | (Some(_), Some(_)) => {
-                    unreachable!(
-                        "the shape check in `handle_batch_write_item` rejects this request"
-                    )
-                }
-            };
-
-            let (old_item, new_item) = match written {
+    // Every request of the batch, in batch order, with its place in `tables`.
+    let flat: Vec<(usize, usize)> = tables
+        .iter()
+        .enumerate()
+        .flat_map(|(table_index, (_, reqs))| {
+            (0..reqs.len()).map(move |request_index| (table_index, request_index))
+        })
+        .collect();
+    // The requests are written a window at a time, and those of a window run
+    // together: no two requests of a batch name one item (`check_batch`), and
+    // each commits on its own, so they do not depend on each other's order.
+    // A window of one, the default, writes them one after another. The
+    // outcomes are folded in batch order either way.
+    let window = limits.batch_write_concurrency.max(1);
+    let mut next = 0usize;
+    'windows: while next < flat.len() {
+        let end = (next + window).min(flat.len());
+        let mut writes: Vec<BoxFuture<'_, Written<'_>>> = Vec::with_capacity(end - next);
+        for &(table_index, request_index) in &flat[next..end] {
+            writes.push(Box::pin(write_request(
+                data,
+                &key_infos[table_index],
+                &tables[table_index].1[request_index],
+                want_index_cc,
+                region,
+                &empty_maps,
+            )));
+        }
+        let outcomes = if writes.len() == 1 {
+            vec![writes.pop().expect("one write").await]
+        } else {
+            futures::future::join_all(writes).await
+        };
+        // The backend became unreachable during this window.
+        let mut unreachable = false;
+        for (&(table_index, request_index), written) in flat[next..end].iter().zip(outcomes) {
+            let table_name = tables[table_index].0;
+            let key_info = &key_infos[table_index];
+            let wr = &tables[table_index].1[request_index];
+            let (old_item, new_item) = match written.outcome {
                 Ok(outcome) => outcome,
                 Err(e) if is_deferrable(&e) => {
                     tracing::debug!(
@@ -270,15 +253,7 @@ async fn write_batch(
                         "BatchWriteItem: write not applied after {applied} committed; it is reported in UnprocessedItems if another request of the batch applies"
                     );
                     last_error = e.to_string();
-                    if matches!(e, StorageError::Connection(_)) {
-                        // The backend is unreachable and the requests after
-                        // this one would wait on it as well: leave them, and
-                        // this one, for the client.
-                        for (name, rest) in remaining_requests(tables, table_index, request_index) {
-                            unprocessed.entry(name).or_default().extend(rest);
-                        }
-                        break 'tables;
-                    }
+                    unreachable |= matches!(e, StorageError::Connection(_));
                     unprocessed
                         .entry(table_name.to_owned())
                         .or_default()
@@ -292,12 +267,12 @@ async fn write_batch(
             collect_icm_if_needed(
                 input.return_item_collection_metrics,
                 key_info,
-                item_or_key,
+                written.item_or_key,
                 table_name,
                 &mut all_icm,
             );
-            total_wcu += item_wcu;
-            *per_table_wcu.entry(table_name.to_owned()).or_default() += item_wcu;
+            total_wcu += written.item_wcu;
+            *per_table_wcu.entry(table_name.to_owned()).or_default() += written.item_wcu;
             if want_index_cc {
                 let (gsi, lsi) = capacity_helpers::index_write_units(
                     old_item.as_ref(),
@@ -314,6 +289,18 @@ async fn write_batch(
                     *l.entry(name).or_default() += cu;
                 }
             }
+        }
+        next = end;
+        if unreachable {
+            // The requests after this window would wait on the backend as
+            // well: leave them for the client. Those of this window were all
+            // tried, and each was folded above on its own outcome.
+            if let Some(&(table_index, request_index)) = flat.get(next) {
+                for (name, rest) in remaining_requests(tables, table_index, request_index) {
+                    unprocessed.entry(name).or_default().extend(rest);
+                }
+            }
+            break 'windows;
         }
     }
 
@@ -384,6 +371,76 @@ async fn write_batch(
             ..Default::default()
         },
     })
+}
+
+/// One request of a batch, written.
+struct Written<'a> {
+    /// The item put, or the key deleted.
+    item_or_key: &'a Item,
+    item_wcu: f64,
+    /// The old item, when it was asked for, and the item put.
+    outcome: Result<(Option<Item>, Option<&'a Item>), StorageError>,
+}
+
+/// Write one request of a batch.
+async fn write_request<'a>(
+    data: &dyn DataEngine,
+    key_info: &TableKeyInfo,
+    wr: &'a WriteRequest,
+    want_index_cc: bool,
+    region: &Arc<str>,
+    empty_maps: &ExpressionMaps,
+) -> Written<'a> {
+    let stream =
+        stream_capture::stream_view_type(key_info).map(|vt| extenddb_storage::StreamCapture {
+            view_type: vt,
+            user_identity: None,
+            region: region.clone(),
+        });
+    let need_old_for_stream = stream.is_some();
+    match (&wr.put_request, &wr.delete_request) {
+        (Some(put), None) => {
+            let item_wcu = capacity_helpers::write_capacity_units(item_size_bytes(&put.item));
+            let written = data
+                .put_item(
+                    key_info,
+                    put.item.clone(),
+                    need_old_for_stream || want_index_cc,
+                    None,
+                    empty_maps,
+                    stream.as_ref(),
+                )
+                .await;
+            Written {
+                item_or_key: &put.item,
+                item_wcu,
+                outcome: written.map(|old| (old, Some(&put.item))),
+            }
+        }
+        (None, Some(del)) => {
+            // TODO(fidelity): DynamoDB charges WCU based on old item size for deletes,
+            // but old item size is not available here. Using key size as lower bound.
+            let item_wcu = capacity_helpers::write_capacity_units(item_size_bytes(&del.key));
+            let written = data
+                .delete_item(
+                    key_info,
+                    &del.key,
+                    need_old_for_stream || want_index_cc,
+                    None,
+                    empty_maps,
+                    stream.as_ref(),
+                )
+                .await;
+            Written {
+                item_or_key: &del.key,
+                item_wcu,
+                outcome: written.map(|old| (old, None)),
+            }
+        }
+        (None, None) | (Some(_), Some(_)) => {
+            unreachable!("the shape check in `handle_batch_write_item` rejects this request")
+        }
+    }
 }
 
 /// Whether a failed write leaves that request for the client to replay

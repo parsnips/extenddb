@@ -73,6 +73,14 @@ pub struct LimitsConfig {
     /// Reject bare reserved keywords in expressions (DynamoDB-compatible default: true).
     #[serde(default = "default_enforce_reserved_keywords")]
     pub enforce_reserved_keywords: bool,
+    /// How many writes of one batch run at once: the requests of a
+    /// `BatchWriteItem` and the write statements of a `BatchExecuteStatement`.
+    /// 1, the default, runs them one after another. The writes of a batch
+    /// name different items and each commits on its own, so the answers are
+    /// the same either way; a larger value lets a backend that gathers writes
+    /// (`storage.postgres.put_batching`) write a batch's puts together.
+    #[serde(default = "default_batch_write_concurrency")]
+    pub batch_write_concurrency: usize,
 }
 
 impl Default for LimitsConfig {
@@ -101,10 +109,14 @@ impl Default for LimitsConfig {
             max_import_item_count: default_max_import_item_count(),
             max_export_item_count: default_max_export_item_count(),
             enforce_reserved_keywords: default_enforce_reserved_keywords(),
+            batch_write_concurrency: default_batch_write_concurrency(),
         }
     }
 }
 
+fn default_batch_write_concurrency() -> usize {
+    1
+}
 fn default_max_item_size() -> usize {
     DEFAULT_MAX_ITEM_SIZE_BYTES
 }

@@ -89,6 +89,28 @@
                                 # DynamoDB request makes concurrent authz queries
                                 # — size this to match expected concurrency.
 
+# put_batching = false          # Write the puts that are waiting at the same
+                                # moment on one table as one multi-row INSERT:
+                                # unconditional puts, and create-only puts
+                                # (attribute_not_exists on the key), on a table
+                                # with no index and no stream. The answers are
+                                # the same. Needs a build with the put-batching
+                                # feature (cargo build --features put-batching);
+                                # another build ignores it with a warning. The
+                                # puts of one BatchWriteItem or
+                                # BatchExecuteStatement only wait together
+                                # when [limits] batch_write_concurrency is
+                                # above 1.
+# put_batch_max_rows = 100      # Most puts in one multi-row INSERT.
+# put_batch_flushers = 1        # Most multi-row INSERTs in flight at once per
+                                # table and kind of put. Each holds one
+                                # connection of the data pool. With 1, a put
+                                # waits behind the INSERT in flight, so more
+                                # puts gather into the next one. More flushers
+                                # write smaller INSERTs side by side, and one
+                                # INSERT that waits on a row lock does not hold
+                                # up every put of the table.
+
 # write_path_index_cache_ttl_ms = 250
                                 # How long, in milliseconds, an item write may
                                 # reuse a table's index definitions (secondary
@@ -189,6 +211,12 @@
 # Preview extension: allow multi-part (composite) keys on base tables.
 # GSIs always support multi-part keys regardless of this setting.
 # allow_multipart_table_keys = false
+#
+# How many writes of one batch run at once: the requests of a BatchWriteItem
+# and the write statements of a BatchExecuteStatement. 1 runs them one after
+# another. The writes of a batch name different items and each commits on its
+# own, so the answers are the same either way.
+# batch_write_concurrency = 1
 
 [logging]
 # level = "info"               # Log level: trace, debug, info, warn, error

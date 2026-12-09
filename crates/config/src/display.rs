@@ -135,6 +135,10 @@ pub fn build_config_entries(cfg: &AppConfig) -> Vec<(String, String)> {
             lim.allow_multipart_table_keys.to_string(),
         ),
         (
+            "limits.batch_write_concurrency".into(),
+            lim.batch_write_concurrency.to_string(),
+        ),
+        (
             "limits.max_import_file_bytes".into(),
             lim.max_import_file_bytes.to_string(),
         ),

@@ -276,6 +276,7 @@ ExtendDB exposes runtime settings that have no DynamoDB equivalent:
 | `index_propagation_delay_ms` | 10 | System-wide default propagation delay for asynchronous secondary-index maintenance (milliseconds), covering GSIs and vector indexes alike. Per-GSI overrides stored in catalog; vector indexes have no per-index override. 0 = synchronous. Accepts the pre-rename name `gsi_propagation_delay_ms` as a deprecated alias, and a catalog created before the rename keeps honouring a value stored under it. |
 | `throttling_enabled` | `true` | Enable provisioned capacity throttling (token bucket per table/partition) |
 | `limits.allow_multipart_table_keys` | `false` | Enable multi-part base table key extension |
+| `limits.batch_write_concurrency` | `1` | How many writes of one batch run at once: the requests of a `BatchWriteItem` and the write statements of a `BatchExecuteStatement`. The writes of a batch name different items and each commits on its own, so the answers do not change |
 | `log_level` | `info` | Runtime log level (trace, debug, info, warn, error) |
 | `sqlx_log_level` | `warn` | Separate log level for sqlx query traces |
 | `allow_credential_import` | `false` | Allow importing credentials via the management API. Only `true` enables it |

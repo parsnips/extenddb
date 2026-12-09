@@ -45,7 +45,40 @@ pub struct PostgresStorageConfig {
         deserialize_with = "extenddb_storage::config::string_coerce::opt_u32"
     )]
     pub write_path_index_cache_ttl_ms: Option<u32>,
+    /// Write the autocommit puts that are waiting at the same moment on one
+    /// table (unconditional puts, and create-only puts when `create_only_puts`
+    /// is on, on a table with no index and no stream to maintain) as one
+    /// multi-row statement. Off by default. It needs a build with the
+    /// `put-batching` feature; a build without it ignores the key with a
+    /// warning. The answers are the same either way; see `data::put_batch`.
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::string_coerce::bool"
+    )]
+    pub put_batching: bool,
+    /// The most puts one multi-row statement holds. Defaults to 100.
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::string_coerce::opt_u32"
+    )]
+    pub put_batch_max_rows: Option<u32>,
+    /// The most multi-row statements in flight at once per table and kind of
+    /// put. Defaults to 1, which gathers the most puts into a statement: a
+    /// put waits behind the statement in flight. More flushers write smaller
+    /// statements side by side, and one statement that waits on a row lock
+    /// does not hold up every put of the table. Each holds one connection of
+    /// the data pool.
+    #[serde(
+        default,
+        deserialize_with = "extenddb_storage::config::string_coerce::opt_u32"
+    )]
+    pub put_batch_flushers: Option<u32>,
 }
+
+/// The default of `put_batch_max_rows`.
+pub const DEFAULT_PUT_BATCH_MAX_ROWS: u32 = 100;
+/// The default of `put_batch_flushers`.
+pub const DEFAULT_PUT_BATCH_FLUSHERS: u32 = 1;
 
 impl Default for PostgresStorageConfig {
     fn default() -> Self {
@@ -55,6 +88,9 @@ impl Default for PostgresStorageConfig {
             catalog_pool_size: None,
             create_only_puts: default_create_only_puts(),
             write_path_index_cache_ttl_ms: None,
+            put_batching: false,
+            put_batch_max_rows: None,
+            put_batch_flushers: None,
         }
     }
 }
@@ -214,6 +250,27 @@ catalog_pool_size = 10"#,
             let cfg: PostgresStorageConfig =
                 toml::from_str(&format!("{conn}\n{extra}")).expect("the config must deserialize");
             assert_eq!(cfg.create_only_puts, expected, "{extra:?}");
+        }
+    }
+
+    /// `put_batching` is off when omitted, and its keys accept the string an
+    /// environment override arrives as.
+    #[test]
+    fn put_batching_defaults_off_and_accepts_both_forms() {
+        let conn = r#"connection_string = "postgresql://u:p@localhost:5432/db""#;
+        let cfg: PostgresStorageConfig = toml::from_str(conn).expect("the config must deserialize");
+        assert!(!cfg.put_batching);
+        assert_eq!(cfg.put_batch_max_rows, None);
+        assert_eq!(cfg.put_batch_flushers, None);
+        for extra in [
+            "put_batching = true\nput_batch_max_rows = 50\nput_batch_flushers = 2",
+            "put_batching = \"true\"\nput_batch_max_rows = \"50\"\nput_batch_flushers = \"2\"",
+        ] {
+            let cfg: PostgresStorageConfig =
+                toml::from_str(&format!("{conn}\n{extra}")).expect("the config must deserialize");
+            assert!(cfg.put_batching, "{extra:?}");
+            assert_eq!(cfg.put_batch_max_rows, Some(50), "{extra:?}");
+            assert_eq!(cfg.put_batch_flushers, Some(2), "{extra:?}");
         }
     }
 }

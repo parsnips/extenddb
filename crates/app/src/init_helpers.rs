@@ -317,6 +317,7 @@ key_path = "{tls_key}"
 # per_account_max_rcu = 80000
 # per_account_max_wcu = 80000
 # allow_multipart_table_keys = false
+# batch_write_concurrency = 1   # Writes of one BatchWriteItem or BatchExecuteStatement run at once
 # max_policy_document_bytes = 6144
 # max_import_file_bytes = 10737418240
 # max_import_item_count = 10000000
